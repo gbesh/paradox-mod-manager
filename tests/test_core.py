@@ -247,5 +247,87 @@ class TestMisc(Base):
         self.assertFalse(p.saves_location(user)[1])
 
 
+class TestUserDir(Base):
+    """Is the game really using the user-data folder set in the manager?"""
+
+    def setUp(self):
+        super().setUp()
+        self.docs = self.path("Documents")
+        self._docs = p.documents_dir
+        self._plat = p.sys.platform
+        p.documents_dir = lambda: self.docs
+        p.sys.platform = "win32"  # default_user_dir() uses ~/.local/share on Linux
+        # HOI4 style: exe in the install root.  CK3 style: binaries/ + game/
+        self.hoi4 = self.path("Hearts of Iron IV")
+        write(os.path.join(self.hoi4, "hoi4.exe"), "")
+        self.ck3 = self.path("Crusader Kings III")
+        write(os.path.join(self.ck3, "binaries", "ck3.exe"), "")
+        os.makedirs(os.path.join(self.ck3, "game"))
+
+    def tearDown(self):
+        p.documents_dir = self._docs
+        p.sys.platform = self._plat
+        super().tearDown()
+
+    def log(self, user_dir, when):
+        f = os.path.join(user_dir, "logs", "system.log")
+        write(f, "x")
+        os.utime(f, (when, when))
+
+    def test_userdir_txt_location(self):
+        self.assertEqual(p.userdir_txt_path(self.hoi4), os.path.join(self.hoi4, "userdir.txt"))
+        self.assertEqual(p.userdir_txt_path(self.ck3), os.path.join(self.ck3, "game", "userdir.txt"))
+
+    def test_write_read_remove_and_stray(self):
+        # a userdir.txt in CK3's install root (what 2.0.0 wrote) is ignored by the game
+        write(os.path.join(self.ck3, "userdir.txt"), "D:/old")
+        self.assertEqual(p.read_userdir_txt(self.ck3), "")
+        self.assertTrue(p.stray_userdir_txt(self.ck3))
+        target = self.path("D", "Paradox Interactive", "Crusader Kings III")
+        where = p.write_userdir_txt(self.ck3, target)
+        self.assertEqual(where, os.path.join(self.ck3, "game", "userdir.txt"))
+        with open(where, encoding="utf-8") as f:
+            self.assertTrue(f.read().strip().endswith("/"))  # trailing slash so the game appends paths safely
+        self.assertEqual(p.read_userdir_txt(self.ck3), os.path.normpath(target))
+        self.assertEqual(p.default_user_dir("ck3", self.ck3), os.path.normpath(target))
+        self.assertFalse(p.stray_userdir_txt(self.ck3), "stray copy is cleaned up")
+        self.assertEqual(len(p.remove_userdir_txt(self.ck3)), 1)
+        self.assertEqual(p.read_userdir_txt(self.ck3), "")
+
+    def test_user_dir_check(self):
+        default = os.path.join(self.docs, "Paradox Interactive", "Hearts of Iron IV")
+        mine = self.path("D", "Paradox Interactive", "Hearts of Iron IV")
+        self.assertIsNone(p.user_dir_check("hoi4", self.hoi4, default), "default folder is always fine")
+        self.assertIsNone(p.user_dir_check("hoi4", self.hoi4, mine), "no evidence either way")
+        self.log(mine, 1_700_000_000)
+        self.log(default, 1_800_000_000)  # the game wrote to Documents more recently
+        issue = p.user_dir_check("hoi4", self.hoi4, mine)
+        self.assertEqual(issue["expected"], default)
+        self.log(mine, 1_900_000_000)  # now it's using mine (e.g. via a userdir.txt or redirected Documents)
+        self.assertIsNone(p.user_dir_check("hoi4", self.hoi4, mine))
+        p.write_userdir_txt(self.hoi4, mine)
+        self.assertIsNone(p.user_dir_check("hoi4", self.hoi4, mine), "userdir.txt makes it the expected folder")
+
+    def test_copy_missing_never_overwrites(self):
+        src, dst = self.path("src"), self.path("dst")
+        write(os.path.join(src, "save games", "a.hoi4"), "old")
+        write(os.path.join(src, "save games", "b.hoi4"), "b")
+        write(os.path.join(dst, "save games", "a.hoi4"), "NEWER")
+        self.assertEqual(p.copy_missing(src, dst), 1)
+        with open(os.path.join(dst, "save games", "a.hoi4"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "NEWER")
+        self.assertTrue(os.path.isfile(os.path.join(dst, "save games", "b.hoi4")))
+
+    def test_find_recent_user_dirs(self):
+        mine = self.path("D", "Paradox Interactive", "Hearts of Iron IV")
+        os.makedirs(mine)
+        elsewhere = os.path.join(self.hoi4, "userdata", "profile")  # e.g. a copy that saves inside its folder
+        self.log(elsewhere, 2_000_000_000)
+        self.log(os.path.join(self.docs, "Paradox Interactive", "Stellaris"), 1_000_000_000)  # old, other game
+        self.assertEqual(p.find_recent_user_dirs("hoi4", self.hoi4, mine, 1_999_999_000), [elsewhere])
+        self.log(mine, 2_000_000_100)
+        self.assertNotIn(p.norm(mine), map(p.norm, p.find_recent_user_dirs("hoi4", self.hoi4, mine, 0)))
+
+
 if __name__ == "__main__":
     unittest.main()

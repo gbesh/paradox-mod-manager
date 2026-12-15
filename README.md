@@ -31,6 +31,7 @@ The app checks for updates when it starts. When a newer release exists, click **
 - **DLC tab:** switch individual DLC off or on.
 - **Playsets:** save and load your own playsets (mods and DLC), export and import load orders as files, copy the load order as text, and **undo the last save**.
 - **Save games:** move the save folder anywhere (the game keeps working through a folder link), or move all user data with `userdir.txt` (classic games). One-click zip **backup of your saves**.
+- **Checks your folders really took effect:** warns when a game is saving somewhere other than the folder you set, and confirms after each launch that the game wrote to your folder.
 - Dark mode, and it remembers the window size and the last tab you used.
 
 ## How it works

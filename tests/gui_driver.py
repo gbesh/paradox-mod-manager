@@ -70,7 +70,19 @@ write(os.path.join(eu5ud, "continue_game.json"), json.dumps({"rawGameVersion": "
 write(os.path.join(eu5ud, "mod", "Better Trade", ".metadata", "metadata.json"),
       json.dumps({"name": "Better Trade", "id": "bt", "version": "2.1", "supported_game_version": "1.0.*"}))
 
+# ---- HOI4: the user picked D:/... but the game has been writing to Documents
+hoi = W("Hearts of Iron IV")
+write(os.path.join(hoi, "hoi4.exe"), "")
+docs = W("Documents")
+hoi_default = os.path.join(docs, "Paradox Interactive", "Hearts of Iron IV")
+hoi_mine = W("D", "Paradox Interactive", "Hearts of Iron IV")
+for d, t in ((hoi_mine, 1_750_000_000), (hoi_default, 1_760_000_000)):
+    write(os.path.join(d, "logs", "system.log"), "x")
+    os.utime(os.path.join(d, "logs", "system.log"), (t, t))
+write(os.path.join(hoi_default, "save games", "GER_1939.hoi4"), "save")
+
 cfg = {"current_game": "ck3", "ui": {"geometry": "1320x800+0+0"}, "games": {
+    "hoi4": {"install_dir": hoi, "user_dir": hoi_mine, "libraries": []},
     "ck3": {"install_dir": ck, "user_dir": ckud, "libraries": [W("MyMods")]},
     "vic3": {"install_dir": v3, "user_dir": v3ud, "libraries": [v3lib]},
     "eu5": {"install_dir": eu5, "user_dir": eu5ud, "libraries": []}}}
@@ -79,6 +91,8 @@ write(W("pmm_config.json"), json.dumps(cfg))
 spec = importlib.util.spec_from_file_location("pmm", src)
 p = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(p)
+p.documents_dir = lambda: docs
+p.sys.platform = "win32"  # default_user_dir() would use ~/.local/share on Linux
 
 # --- stubs: dialogs auto-answer, fake GitHub release
 log = []
@@ -264,6 +278,86 @@ def s_small():
 
 
 @step
+def s_hoi4_banner():
+    app.game_combo.set("Hearts of Iron IV")
+    app.on_game_change()
+    root.update()
+    check(app.dir_banner.winfo_ismapped(), "HOI4: warning shown when the game uses another folder")
+    check(hoi_default in app.dir_banner_var.get(), f"banner names the real folder: {app.dir_banner_var.get()}")
+    shot("hoi4_banner")
+    side = app.save_btn.master
+    lowest = max(w.winfo_y() + w.winfo_height() for w in side.winfo_children()
+                 if w.winfo_ismapped() and w is not app.save_btn and "Launch" not in str(w.cget("text") if
+                 isinstance(w, p.ttk.Button) else ""))
+    check(lowest <= app.save_btn.winfo_y(), f"side panel fits with two banners ({lowest} <= {app.save_btn.winfo_y()})")
+    labels = [w.cget("text") for w in app.dir_banner_btns.winfo_children()]
+    check(labels[0] == "Make HOI4 use my folder", f"fix button offered: {labels}")
+    app.dir_banner_btns.winfo_children()[0].invoke()
+    check(p.read_userdir_txt(hoi) == os.path.normpath(hoi_mine), "userdir.txt now points HOI4 at my folder")
+    check(os.path.isfile(os.path.join(hoi_mine, "save games", "GER_1939.hoi4")), "existing saves copied across")
+    root.update()
+    check(not app.dir_banner.winfo_ismapped(), "banner gone after the fix")
+    # now pretend the game started but wrote somewhere else (a copy that ignores userdir.txt)
+    app._t0 = p.time.time()
+    app.watch_launch("hoi4", hoi_mine, app._t0, timeout=3)
+    stray = os.path.join(hoi, "userdata", "profile")
+    write(os.path.join(stray, "logs", "system.log"), "x")
+
+
+@step
+def s_wait_watch1():
+    pass
+
+
+@step
+def s_wait_watch2():
+    pass
+
+
+@step
+def s_wait_watch3():
+    pass
+
+
+@step
+def s_watch_result():
+    txt = app.dir_banner_var.get()
+    check(app.dir_banner.winfo_ismapped() and "hasn't written anything" in txt, f"post-launch warning: {txt}")
+    check(os.path.join(hoi, "userdata", "profile") in txt, "post-launch warning says where it wrote instead")
+    shot("hoi4_after_launch")
+    # and the happy path: the game writes to my folder
+    app.hide_dir_banner()
+    t0 = p.time.time()
+    app.watch_launch("hoi4", hoi_mine, t0, timeout=30)
+    write(os.path.join(hoi_mine, "logs", "game.log"), "x")
+
+
+@step
+def s_wait_watch4():
+    pass
+
+
+@step
+def s_wait_watch5():
+    pass
+
+
+@step
+def s_watch_ok():
+    check(app.status_var.get().startswith("✓ Hearts of Iron IV is using"), f"verified: {app.status_var.get()}")
+    check(not app.dir_banner.winfo_ismapped(), "no warning when the game uses my folder")
+    app.open_settings()
+
+
+@step
+def s_settings_hint():
+    shot("hoi4_settings")
+    for w in root.winfo_children():
+        if isinstance(w, p.tk.Toplevel):
+            w.destroy()
+
+
+@step
 def s_end():
     check(os.path.isfile(W("saves.zip")), "save backup zip written")
     shot("ck3_light_end")
@@ -280,7 +374,8 @@ def run(i=0):
             import traceback
             traceback.print_exc()
             check(False, f"step {steps[i].__name__} raised {e}")
-        root.after(1200, lambda: run(i + 1))
+        delay = 4500 if steps[i].__name__.startswith("s_wait_watch") else 1200
+        root.after(delay, lambda: run(i + 1))
 
 
 root.after(2500, run)

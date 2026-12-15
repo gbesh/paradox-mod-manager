@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.0.1
+
+- **Checks the game really uses your folders.** The "User data folder" setting tells the manager where to look; it can't move the game by itself. Now the manager checks which folder each game has actually been writing its logs to. If that isn't the folder you set, a banner says where the game's data really is, with **Make it use my folder** and **Use its folder instead**.
+- **Confirms after launch.** About two minutes after you start a game from the manager, it checks the game wrote to your user data folder (and so to your saves location). If it didn't, it tells you, and where it found the game writing instead.
+- **Fixed `userdir.txt` for CK3 and Imperator.** These games read it from their `game` folder, not beside the .exe, so "Move all user data" did nothing for them before. A copy left in the wrong place is flagged and moved.
+- Copying data to a new folder never overwrites files that are already there.
+- Settings shows whether the game has really used the folder in the box, and when it last did.
+
 ## 2.0.0
 
 - **New games:** Europa Universalis V (edits the active playset in `playsets.json`) and Victoria 3 (`content_load.json`), including their DLC.

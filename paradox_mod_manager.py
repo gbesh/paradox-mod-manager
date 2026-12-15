@@ -23,7 +23,7 @@ Requires Python 3.8+ (Tkinter is included with the python.org Windows installer)
 Run:  python paradox_mod_manager.py
 """
 
-__version__ = "2.0.0"
+__version__ = "2.0.1"
 UPDATE_REPO = "gbesh/paradox-mod-manager"
 APP_NAME = "Paradox Mod Manager"
 
@@ -38,6 +38,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.request
 import zipfile
 
@@ -154,17 +155,76 @@ def documents_dir():
     return os.path.join(os.path.expanduser("~"), "Documents")
 
 
+def userdir_txt_path(install_dir):
+    """Where the game reads userdir.txt. Jomini games (CK3, Imperator) keep their exe in binaries/ and read
+    it from <install>/game; older Clausewitz games (EU4, HOI4, Stellaris) read it beside the exe."""
+    if not install_dir:
+        return ""
+    game = os.path.join(install_dir, "game")
+    if os.path.isdir(game) and os.path.isdir(os.path.join(install_dir, "binaries")):
+        return os.path.join(game, "userdir.txt")
+    return os.path.join(install_dir, "userdir.txt")
+
+
+def stray_userdir_txt(install_dir):
+    """A userdir.txt in the install root of a Jomini game, which the game ignores (written by
+    Paradox Mod Manager 2.0.0 and earlier). Returns its path or ''."""
+    if not install_dir:
+        return ""
+    root = os.path.join(install_dir, "userdir.txt")
+    return root if norm(root) != norm(userdir_txt_path(install_dir)) and os.path.isfile(root) else ""
+
+
 def read_userdir_txt(install_dir):
-    p = os.path.join(install_dir, "userdir.txt") if install_dir else ""
+    p = userdir_txt_path(install_dir)
     if p and os.path.isfile(p):
         try:
             with open(p, "r", encoding="utf-8-sig") as f:
                 for line in f:
                     if line.strip():
-                        return line.strip().strip('"')
+                        return os.path.normpath(line.strip().strip('"'))
         except OSError:
             pass
     return ""
+
+
+def write_userdir_txt(install_dir, target):
+    """Point the game at target. Returns the userdir.txt path written. Also removes a stray copy."""
+    p = userdir_txt_path(install_dir)
+    if not p:
+        raise OSError("Set the game install folder first.")
+    os.makedirs(target, exist_ok=True)
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(os.path.abspath(target).replace("\\", "/").rstrip("/") + "/\n")
+    stray = stray_userdir_txt(install_dir)
+    if stray:
+        os.remove(stray)
+    return p
+
+
+def copy_missing(src, dst):
+    """Copy src's files into dst without overwriting anything already there. Returns files copied."""
+    n = 0
+    for dirpath, dirnames, filenames in os.walk(src):
+        rel = os.path.relpath(dirpath, src)
+        out = os.path.normpath(os.path.join(dst, rel))
+        os.makedirs(out, exist_ok=True)
+        for fn in filenames:
+            d = os.path.join(out, fn)
+            if not os.path.exists(d):
+                shutil.copy2(os.path.join(dirpath, fn), d)
+                n += 1
+    return n
+
+
+def remove_userdir_txt(install_dir):
+    """Delete userdir.txt (and any stray copy). Returns the paths removed."""
+    removed = []
+    for p in (userdir_txt_path(install_dir), stray_userdir_txt(install_dir)):
+        if p and os.path.isfile(p):
+            os.remove(p)
+            removed.append(p)
+    return removed
 
 
 def default_user_dir(game_key, install_dir=""):
@@ -175,6 +235,68 @@ def default_user_dir(game_key, install_dir=""):
     if sys.platform.startswith("linux"):
         return os.path.join(os.path.expanduser("~"), ".local", "share", "Paradox Interactive", folder)
     return os.path.join(documents_dir(), "Paradox Interactive", folder)
+
+
+def newest_log_time(user_dir):
+    """mtime of the newest file in <user_dir>/logs. Paradox games rewrite these on every start,
+    so this shows when the game last used the folder (0.0 = never)."""
+    best = 0.0
+    d = os.path.join(user_dir, "logs") if user_dir else ""
+    try:
+        for fn in os.listdir(d):
+            fp = os.path.join(d, fn)
+            if fn.lower().endswith((".log", ".txt", ".csv")) and os.path.isfile(fp):
+                best = max(best, os.path.getmtime(fp))
+    except OSError:
+        pass
+    return best
+
+
+def user_dir_check(key, install_dir, configured):
+    """Is the game really using the configured user-data folder? Returns None when it looks right
+    (or can't be judged), else {"expected": folder, "expected_time": t, "configured_time": t}.
+    'expected' is where the game goes by itself (userdir.txt or Documents); it only counts as a
+    problem when the game has written there more recently than to the configured folder."""
+    expected = default_user_dir(key, install_dir)
+    if not configured or norm(configured) == norm(expected):
+        return None
+    t_cfg, t_exp = newest_log_time(configured), newest_log_time(expected)
+    if t_exp > t_cfg:
+        return {"expected": expected, "expected_time": t_exp, "configured_time": t_cfg}
+    return None
+
+
+def find_recent_user_dirs(key, install_dir, configured, since):
+    """Folders (other than configured) where this game wrote logs at or after `since`: the likely place
+    it really keeps its data. Looks at the default folder, userdir.txt, siblings of the configured
+    folder, Documents/Paradox Interactive and inside the install folder."""
+    cands = [default_user_dir(key, install_dir),
+             os.path.join(documents_dir(), "Paradox Interactive", GAMES[key]["user_folder"])]
+    for parent in (os.path.dirname(os.path.normpath(configured)) if configured else "",
+                   os.path.join(documents_dir(), "Paradox Interactive")):
+        try:
+            cands += [os.path.join(parent, d) for d in os.listdir(parent)
+                      if os.path.isdir(os.path.join(parent, d))]
+        except OSError:
+            pass
+    if install_dir and os.path.isdir(install_dir):
+        base = os.path.normpath(install_dir)
+        for dirpath, dirnames, _ in os.walk(base):
+            depth = 0 if dirpath == base else os.path.relpath(dirpath, base).count(os.sep) + 1
+            if "logs" in dirnames:
+                cands.append(dirpath)
+            if depth >= 3:
+                dirnames[:] = []
+    out, seen = [], {norm(configured)} if configured else set()
+    for c in cands:
+        n = norm(c)
+        if n in seen:
+            continue
+        seen.add(n)
+        t = newest_log_time(c)
+        if t >= since:
+            out.append((t, c))
+    return [c for t, c in sorted(out, reverse=True)]
 
 
 def steam_roots():
@@ -1515,6 +1637,14 @@ class App:
                                      command=self.do_update)
         self.update_btn.pack(side="right", padx=4)
 
+        # user-data folder warning (shown when the game isn't using the folder set here)
+        self.dir_banner = ttk.Frame(self.root, style="Banner.TFrame", padding=(10, 4))
+        self.dir_banner_var = tk.StringVar()
+        ttk.Label(self.dir_banner, textvariable=self.dir_banner_var, style="Banner.TLabel", wraplength=760,
+                  justify="left").pack(side="left", fill="x", expand=True)
+        self.dir_banner_btns = ttk.Frame(self.dir_banner, style="Banner.TFrame")
+        self.dir_banner_btns.pack(side="right")
+
         self.status_var = tk.StringVar()
         ttk.Label(self.root, textvariable=self.status_var, anchor="w", padding=(8, 3),
                   relief="sunken").pack(fill="x", side="bottom")
@@ -1603,8 +1733,6 @@ class App:
         pair(("▲ Up", lambda: self.move(-1)), ("▼ Down", lambda: self.move(1)))
         pair(("⤒ Top", lambda: self.move_end(True)), ("⤓ Bottom", lambda: self.move_end(False)))
         pair(("Enable all shown", lambda: self.set_all(True)), ("Disable all", lambda: self.set_all(False)))
-        ttk.Label(side, text="Tip: drag enabled mods to reorder, right-click for more.",
-                  style="Muted.TLabel", wraplength=230).pack(anchor="w", pady=(2, 0))
         ttk.Separator(side).pack(fill="x", pady=6)
         btn("Sort by dependencies", self.sort_deps)
         btn("Show file conflicts…", lambda: self.show_conflicts())
@@ -1681,11 +1809,13 @@ class App:
             self.status(f"User data folder not found: {ud} — set it in Settings / Locations.")
         else:
             n = len([m for m in self.mods.values() if m["source"] != "Missing"])
-            msg = f"{n} mods found, {len(self.enabled)} enabled.  {self.dlc_summary()}"
+            msg = (f"{n} mods found, {len(self.enabled)} enabled.  {self.dlc_summary()}"
+                   "   Tip: drag enabled mods to reorder; right-click a mod for more.")
             if st["errors"]:
                 msg += f"  {len(st['errors'])} problem(s): {st['errors'][0]}"
             self.status(msg)
         self.schedule_conflicts()
+        self.check_user_dir()
 
     def update_header(self):
         v = self.game_disp or "unknown (set install folder or a version override)"
@@ -2241,10 +2371,133 @@ class App:
         if self.g["launch_args"].strip():
             args += self.g["launch_args"].split()
         try:
+            t0 = time.time()
             subprocess.Popen(args, cwd=os.path.dirname(exe))
             self.status(f"Launched {os.path.basename(exe)} with {len(self.enabled)} mods.")
+            self.watch_launch(self.key, self.user_dir(), t0)
         except OSError as e:
             messagebox.showerror(APP_NAME, f"Could not launch the game:\n{e}", parent=self.root)
+
+    # ------------------------------------------------------------------ is the game using our folder?
+    def hide_dir_banner(self):
+        self.dir_banner.pack_forget()
+
+    def show_dir_banner(self, text, actions):
+        self.dir_banner_var.set(text)
+        for w in self.dir_banner_btns.winfo_children():
+            w.destroy()
+        for label, cmd, accent in actions:
+            ttk.Button(self.dir_banner_btns, text=label, command=cmd,
+                       style="Accent.TButton" if accent else "TButton").pack(side="left", padx=3)
+        self.dir_banner.pack(fill="x", before=self.body)
+
+    def check_user_dir(self):
+        """Warn when the game has been writing its data somewhere other than the folder set here."""
+        self.hide_dir_banner()
+        g, game = self.g, GAMES[self.key]["name"]
+        if not g["install_dir"] or not g["user_dir"]:
+            return
+        issue = user_dir_check(self.key, g["install_dir"], g["user_dir"])
+        if not issue or g.get("dir_warning_dismissed") == norm(issue["expected"]):
+            return
+        when = datetime.datetime.fromtimestamp(issue["expected_time"]).strftime("%d %b %Y %H:%M")
+        text = (f"{game} isn't using the user data folder set here. It last saved its data to "
+                f"{issue['expected']} ({when}), not {g['user_dir']}.")
+        actions = []
+        if self.backend.supports_userdir_txt:
+            actions.append((f"Make {self.short_name()} use my folder", self.make_game_use_folder, True))
+        actions.append(("Use its folder instead", lambda e=issue["expected"]: self.use_folder(e), False))
+        actions.append(("Dismiss", lambda e=issue["expected"]: self.dismiss_dir_warning(e), False))
+        self.show_dir_banner(text, actions)
+
+    def short_name(self):
+        return {"ck3": "CK3", "eu4": "EU4", "eu5": "EU5", "hoi4": "HOI4", "vic3": "Vic3"}.get(
+            self.key, GAMES[self.key]["name"])
+
+    def dismiss_dir_warning(self, expected):
+        self.g["dir_warning_dismissed"] = norm(expected)
+        self.save_cfg()
+        self.hide_dir_banner()
+
+    def use_folder(self, folder):
+        if self.dirty and not self.confirm_discard():
+            return
+        self.g["user_dir"] = folder
+        self.g.pop("dir_warning_dismissed", None)
+        self.save_cfg()
+        self.dirty = False
+        self.refresh()
+        self.status(f"User data folder set to {folder}.")
+
+    def make_game_use_folder(self):
+        g, game = self.g, GAMES[self.key]["name"]
+        target, current = g["user_dir"], default_user_dir(self.key, g["install_dir"])
+        where = userdir_txt_path(g["install_dir"])
+        if not messagebox.askyesno(APP_NAME, f"Make {game} keep its data (saves, mods, settings) in\n{target}?\n\n"
+                                             f"This writes {where}, Paradox's own setting for this. Close the game "
+                                             "first.", parent=self.root):
+            return
+        copied = 0
+        try:
+            if os.path.isdir(current) and norm(current) != norm(target) and messagebox.askyesno(
+                    APP_NAME, f"Copy the saves, mods and settings it has in\n{current}\ninto\n{target}?\n\n"
+                              "Files already in the new folder are kept; nothing is deleted.", parent=self.root):
+                copied = copy_missing(current, target)
+            write_userdir_txt(g["install_dir"], target)
+        except (OSError, shutil.Error) as e:
+            messagebox.showerror(APP_NAME, f"Couldn't write userdir.txt:\n{e}\n\nIf this is a permissions error, "
+                                           "the game folder is protected (e.g. under Program Files).", parent=self.root)
+            return
+        g.pop("dir_warning_dismissed", None)
+        self.save_cfg()
+        self.hide_dir_banner()
+        self.status((f"Copied {copied} file(s). " if copied else "") +
+                    f"Done. Launch {game} from here once and the manager will confirm it uses {target}.")
+
+    def watch_launch(self, key, ud, t0, timeout=120):
+        """After launching, confirm the game writes to the user data folder; if it doesn't, say where it went."""
+        game = GAMES[key]["name"]
+        g = self.cfg["games"][key]
+
+        def tick():
+            if newest_log_time(ud) >= t0 - 2:
+                g["user_dir_verified"] = ud
+                self.save_cfg()
+                if self.key == key:
+                    self.hide_dir_banner()
+                    self.status(f"✓ {game} is using {ud}.")
+                return
+            if time.time() < t0 + timeout:
+                self.root.after(5000, tick)
+                return
+            install = g["install_dir"]
+
+            def search():
+                found = find_recent_user_dirs(key, install, ud, t0 - 2)
+                self.root.after(0, lambda: report(found))
+
+            threading.Thread(target=search, daemon=True).start()
+
+        def report(found):
+            g.pop("user_dir_verified", None)
+            self.save_cfg()
+            if self.key != key:
+                return
+            text = (f"{game} started at {datetime.datetime.fromtimestamp(t0):%H:%M} but hasn't written anything to "
+                    f"{ud}, so it's keeping its data somewhere else.")
+            actions = []
+            if found:
+                text += f" It wrote to {found[0]} instead."
+                actions.append(("Use that folder", lambda f=found[0]: self.use_folder(f), True))
+            else:
+                text += (" Something outside this manager decides its folder, for example a different copy of the "
+                         "game or a tool that changes where it saves.")
+            if self.backend.supports_userdir_txt:
+                actions.append((f"Make {self.short_name()} use my folder", self.make_game_use_folder, not found))
+            actions.append(("Dismiss", self.hide_dir_banner, False))
+            self.show_dir_banner(text, actions)
+
+        self.root.after(8000, tick)
 
     def prelaunch_dialog(self, probs):
         res = {"go": False}
@@ -2445,6 +2698,7 @@ class SettingsDialog:
         self.path_row("User data folder", "user_dir", "dir", ("Use default", lambda: self.v["user_dir"].set("")))
         self.hint(lambda: "Default: " + default_user_dir(app.key, self.v["install_dir"].get()) +
                   f"   (holds mod/, {app.backend.load_file}, save games)")
+        self.hint(self.usage_hint)
         self.text_row("Game version override", "version_override")
         self.hint(lambda: "Detected: " + (detect_game_version(self.v["install_dir"].get(), self.cur_ud())[1]
                                           or "unknown") + "   — leave blank to use detected")
@@ -2483,7 +2737,9 @@ class SettingsDialog:
         ttk.Label(sf, style="Muted.TLabel", wraplength=720, justify="left",
                   text="Existing saves are moved to the new folder, and the game's 'save games' folder becomes a "
                        "link to it, so the game keeps working unchanged. Undo copies saves back and leaves the "
-                       "custom folder untouched.").grid(row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
+                       "custom folder untouched. The redirect lives inside the user data folder, so it only "
+                       "applies while the game really uses that folder (see the Locations tab)."
+                  ).grid(row=3, column=0, columnspan=3, sticky="w", pady=(4, 0))
 
         uf = ttk.LabelFrame(f3, text="Move ALL user data (mods, saves, settings, logs)", padding=8)
         uf.grid(row=0, column=0, sticky="ew", pady=4)
@@ -2493,13 +2749,17 @@ class SettingsDialog:
                            "'User data folder' at wherever the game keeps its data.").pack(anchor="w")
         else:
             ttk.Label(uf, style="Muted.TLabel", wraplength=720, justify="left",
-                      text="Writes userdir.txt into the game install folder, which tells the game to use a different "
-                           "user data folder. May need admin rights if the game is under Program Files, and a game "
-                           "file verification in Steam can remove it.").pack(anchor="w")
+                      text="Writes userdir.txt into the game folder (beside the .exe, or in game\\ for CK3 and "
+                           "Imperator), Paradox's own setting for where the game keeps its data. May need admin "
+                           "rights under Program Files. The official Paradox launcher may still look in the old "
+                           "place; launch from this manager instead.").pack(anchor="w")
+            self.userdir_state = tk.StringVar()
+            ttk.Label(uf, textvariable=self.userdir_state).pack(anchor="w", pady=(6, 0))
             ub = ttk.Frame(uf)
             ub.pack(anchor="w", pady=(6, 0))
-            ttk.Button(ub, text="Relocate with userdir.txt…", command=self.write_userdir).pack(side="left")
-            ttk.Button(ub, text="Remove userdir.txt", command=self.remove_userdir).pack(side="left", padx=6)
+            ttk.Button(ub, text="Use the folder from Locations", command=self.write_userdir_current).pack(side="left")
+            ttk.Button(ub, text="Choose a folder…", command=self.write_userdir).pack(side="left", padx=6)
+            ttk.Button(ub, text="Remove userdir.txt", command=self.remove_userdir).pack(side="left")
 
         bb = ttk.Frame(outer)
         bb.pack(fill="x", pady=(10, 0))
@@ -2536,6 +2796,18 @@ class SettingsDialog:
         self.row += 1
         self.hints.append((var, text))
 
+    def usage_hint(self):
+        """Says whether the game is really using the folder in the box (judged by its log files)."""
+        inst, ud = self.v["install_dir"].get().strip(), self.cur_ud()
+        game = GAMES[self.app.key]["name"]
+        issue = user_dir_check(self.app.key, inst, self.v["user_dir"].get().strip()) if inst else None
+        if issue:
+            return f"⚠ {game} is actually saving to {issue['expected']} — see 'Advanced' to change that."
+        t = newest_log_time(ud)
+        if t:
+            return f"✔ {game} last used this folder on {datetime.datetime.fromtimestamp(t):%d %b %Y %H:%M}."
+        return f"Not confirmed yet: launch {game} from the manager once and it will check."
+
     def cur_ud(self):
         return self.v["user_dir"].get().strip() or default_user_dir(self.app.key, self.v["install_dir"].get().strip())
 
@@ -2544,6 +2816,15 @@ class SettingsDialog:
             var.set(t() if callable(t) else t)
         loc, linked = saves_location(self.cur_ud())
         self.saves_info.set(f"Currently: {loc}" + ("   (redirected)" if linked else "   (default)"))
+        if getattr(self, "userdir_state", None) is not None:
+            inst = self.v["install_dir"].get().strip()
+            cur, where = read_userdir_txt(inst), userdir_txt_path(inst)
+            stray = stray_userdir_txt(inst)
+            msg = (f"{where} points the game at: {cur}" if cur else
+                   "No userdir.txt — the game uses its default folder in Documents.")
+            if stray:
+                msg += f"\n⚠ {stray} is in the wrong place and is ignored by the game; saving a folder here moves it."
+            self.userdir_state.set(msg if inst else "Set the install folder on the Locations tab first.")
 
     def browse(self, var, kind):
         start = var.get() or None
@@ -2614,44 +2895,53 @@ class SettingsDialog:
             messagebox.showerror(APP_NAME, f"Undo failed:\n{e}", parent=self.w)
         self.refresh_hints()
 
-    def write_userdir(self):
+    def write_userdir_current(self):
+        target = self.v["user_dir"].get().strip()
+        if not target:
+            messagebox.showinfo(APP_NAME, "Enter a user data folder on the Locations tab first.", parent=self.w)
+            return
+        self.write_userdir(target)
+
+    def write_userdir(self, target=None):
         inst = self.v["install_dir"].get().strip()
         if not inst or not os.path.isdir(inst):
             messagebox.showerror(APP_NAME, "Set the game install folder first.", parent=self.w)
             return
-        target = filedialog.askdirectory(parent=self.w, title="New location for ALL user data")
         if not target:
-            return
+            target = filedialog.askdirectory(parent=self.w, title="New location for ALL user data")
+            if not target:
+                return
         target = os.path.normpath(target)
-        old = self.cur_ud()
+        old = default_user_dir(self.app.key, inst)
         try:
             if os.path.isdir(old) and norm(old) != norm(target) and messagebox.askyesno(
-                    APP_NAME, f"Copy your existing user data from\n{old}\nto\n{target}?\n\n(Nothing is deleted.)",
-                    parent=self.w):
-                shutil.copytree(old, target, dirs_exist_ok=True, symlinks=True)
-            os.makedirs(target, exist_ok=True)
-            with open(os.path.join(inst, "userdir.txt"), "w", encoding="utf-8") as fh:
-                fh.write(target.replace("\\", "/") + "\n")
+                    APP_NAME, f"Copy the game's existing data from\n{old}\nto\n{target}?\n\n"
+                              "Files already in the new folder are kept; nothing is deleted.", parent=self.w):
+                copy_missing(old, target)
+            where = write_userdir_txt(inst, target)
             self.v["user_dir"].set(target)
             self.apply()
-            messagebox.showinfo(APP_NAME, "userdir.txt written. Start the game once and confirm a new save "
-                                          "appears in the new folder.", parent=self.w)
+            self.app.g.pop("dir_warning_dismissed", None)
+            messagebox.showinfo(APP_NAME, f"Wrote {where}.\n\nLaunch the game from the manager once; it will check "
+                                          "that the game really uses the new folder.", parent=self.w)
         except (OSError, shutil.Error) as e:
             messagebox.showerror(APP_NAME, f"Failed:\n{e}\n\nIf this is a permissions error, the install folder "
                                            "is protected — use the save-games redirect instead.", parent=self.w)
+        self.refresh_hints()
 
     def remove_userdir(self):
-        p = os.path.join(self.v["install_dir"].get().strip(), "userdir.txt")
-        if not os.path.isfile(p):
+        inst = self.v["install_dir"].get().strip()
+        if not read_userdir_txt(inst) and not stray_userdir_txt(inst):
             messagebox.showinfo(APP_NAME, "No userdir.txt present.", parent=self.w)
             return
         try:
-            os.remove(p)
+            remove_userdir_txt(inst)
             self.v["user_dir"].set("")
-            messagebox.showinfo(APP_NAME, "Removed. The game uses the default location again; your data in the "
-                                          "custom folder was left untouched.", parent=self.w)
+            messagebox.showinfo(APP_NAME, "Removed. The game uses its default folder in Documents again; your data "
+                                          "in the custom folder was left untouched.", parent=self.w)
         except OSError as e:
             messagebox.showerror(APP_NAME, f"Failed:\n{e}", parent=self.w)
+        self.refresh_hints()
 
     def ok(self):
         inst = self.v["install_dir"].get().strip()
