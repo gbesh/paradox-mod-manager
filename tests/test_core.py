@@ -329,5 +329,89 @@ class TestUserDir(Base):
         self.assertNotIn(p.norm(mine), map(p.norm, p.find_recent_user_dirs("hoi4", self.hoi4, mine, 0)))
 
 
+def bstr(s):
+    """A string the way binary Paradox saves store it: 0x0f00, length (uint16 LE), bytes."""
+    b = s.encode("utf-8")
+    return b"\x0f\x00" + len(b).to_bytes(2, "little") + b
+
+
+class TestFeatures21(Base):
+    def test_link_folder(self):
+        src, dst = self.path("OneDrive", "HOI4"), self.path("D", "HOI4")
+        write(os.path.join(src, "settings.txt"), "new")
+        write(os.path.join(src, "logs", "game.log"), "x")
+        write(os.path.join(dst, "settings.txt"), "old")
+        write(os.path.join(dst, "save games", "a.hoi4"), "save")
+        os.utime(os.path.join(dst, "settings.txt"), (1_000_000_000, 1_000_000_000))
+        r = p.link_folder(src, dst)
+        self.assertEqual((r["copied"], r["replaced"]), (1, 1))
+        self.assertTrue(p.is_link(src))
+        with open(os.path.join(src, "settings.txt"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "new")  # reached through the link
+        self.assertTrue(os.path.isfile(os.path.join(src, "save games", "a.hoi4")))
+        self.assertTrue(os.path.isfile(os.path.join(r["replaced_dir"], "settings.txt")))
+        self.assertTrue(os.path.isfile(os.path.join(r["kept"], "settings.txt")), "original kept")
+        with self.assertRaises(OSError):
+            p.link_folder(src, dst)  # already linked
+
+    def test_activity_files_count(self):
+        d = self.path("u")
+        write(os.path.join(d, "console_history.txt"), "run x")
+        self.assertGreater(p.newest_log_time(d), 0)
+
+    def test_read_jomini_binary_save(self):
+        meta = (b"\x01\x00" + bstr("1.19.0.6") + b"\x02\x00" + bstr("King Aemon II") + bstr("Refined UI (2.0.5)")
+                + bstr("mod/3034473189.mod") + bstr("mod/2950245430.mod") + bstr("mod/9999999999 Gone.mod"))
+        f = self.path("save games", "a.ck3")
+        os.makedirs(os.path.dirname(f))
+        with open(f, "wb") as fh:
+            fh.write(b"SAV0103aabbccdd00000000\n" + meta + b"PK\x03\x04rest-of-zip")
+        info = p.read_save_info(f)
+        self.assertEqual(info["version"], "1.19.0.6")
+        self.assertEqual(info["mods"], ["mod/3034473189.mod", "mod/2950245430.mod", "mod/9999999999 Gone.mod"])
+        mods = {"mod/2950245430.mod": p.new_mod("mod/2950245430.mod", name="AGOT+", source="Local", exists=True),
+                "x": p.new_mod("x", name="AGOT Submod Core", source="Workshop", remote_id="3034473189", exists=True)}
+        self.assertEqual(p.match_save_mods(info, mods), (["x", "mod/2950245430.mod"], ["9999999999 Gone"]))
+        self.assertEqual(p.list_saves(os.path.dirname(f))[0][0], f)
+
+    def test_read_eu4_text_save(self):
+        f = self.path("autosave.eu4")
+        write(f, 'EU4txt\ndate=1486.1.1\nsavegame_versions={\n\t"1.37.0.0"\n}\ndlc_enabled={\n\t"Wealth of Nations"\n}\n'
+                 'mods_enabled_names={\n\t{\n\t\tfilename="mod/ugc_123456789.mod"\n\t\tname="Better UI"\n\t}\n}\n')
+        info = p.read_save_info(f)
+        self.assertEqual(info["version"], "1.37.0.0")
+        self.assertEqual(info["mods"], ["mod/ugc_123456789.mod"])
+        self.assertEqual(info["dlc"], ["Wealth of Nations"])
+        mods = {"m": p.new_mod("m", name="Better UI", source="Workshop", remote_id="123456789", exists=True)}
+        self.assertEqual(p.match_save_mods(info, mods), (["m"], []))
+
+    def test_workshop_helpers(self):
+        self.assertEqual(p.strip_bbcode("[h1][b]Hi[/b][/h1]\n[img]x.gif[/img][url=http://a]link[/url]"), "Hi\nlink")
+        d = self.path("modA")
+        write(os.path.join(d, "descriptor.mod"), 'name="A"')
+        os.utime(d, (1_000_000_000, 1_000_000_000))
+        os.utime(os.path.join(d, "descriptor.mod"), (1_000_000_000, 1_000_000_000))
+        m = p.new_mod("a", path=d, source="Local", exists=True)
+        self.assertEqual(p.workshop_state(m, {"time_updated": 1_100_000_000}), "newer")
+        self.assertEqual(p.workshop_state(m, {"time_updated": 900_000_000}), "")
+        self.assertEqual(p.workshop_state(m, None), "")
+
+    def test_apply_playset_and_shortcut_command(self):
+        user = self.path("docs", "CK3")
+        write(os.path.join(user, "mod", "a", "descriptor.mod"), 'name="A"')
+        write(os.path.join(user, "mod", "a.mod"), 'name="A"\npath="mod/a"')
+        g = p.default_game_cfg()
+        g.update(install_dir=self.path("nope"), scan_workshop=False,
+                 playsets={"AGOT": {"mods": ["mod/a.mod", "mod/gone.mod"], "disabled_dlcs": ["dlc/x.dlc"]}})
+        self.assertEqual(p.apply_playset("ck3", g, "AGOT", user), ["mod/gone.mod"])
+        data = load(os.path.join(user, "dlc_load.json"))
+        self.assertEqual((data["enabled_mods"], data["disabled_dlcs"]), (["mod/a.mod"], ["dlc/x.dlc"]))
+        with self.assertRaises(KeyError):
+            p.apply_playset("ck3", g, "Nope", user)
+        target, args = p.shortcut_command("ck3", "AGOT")
+        self.assertTrue(args.endswith('--launch ck3 --playset "AGOT"'))
+        self.assertEqual(p.safe_filename('CK3: "A/B"'), "CK3- -A-B")
+
+
 if __name__ == "__main__":
     unittest.main()

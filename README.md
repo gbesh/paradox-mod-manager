@@ -31,7 +31,11 @@ The app checks for updates when it starts. When a newer release exists, click **
 - **DLC tab:** switch individual DLC off or on.
 - **Playsets:** save and load your own playsets (mods and DLC), export and import load orders as files, copy the load order as text, and **undo the last save**.
 - **Save games:** move the save folder anywhere (the game keeps working through a folder link), or move all user data with `userdir.txt` (classic games). One-click zip **backup of your saves**.
-- **Checks your folders really took effect:** warns when a game is saving somewhere other than the folder you set, and confirms after each launch that the game wrote to your folder.
+- **Steam Workshop update alerts:** see when each mod was last updated on the Workshop, with ⬆ on mods that have a newer version than your copy. Uses Steam's public data, so no login is needed.
+- **Saves tab:** browse your saves with their game version and the mods they were played with, and switch your load order to match a save in one click.
+- **Desktop shortcuts** that apply a playset and start the game in one click.
+- **Mod details panel:** thumbnail, description, tags, Workshop dates and links for the selected mod.
+- **Checks your folders really took effect:** warns when a game is saving somewhere other than the folder you set, and confirms after each launch that the game wrote to your folder. For games that ignore `userdir.txt`, it can move their data into your folder and leave a link where the game looks.
 - Dark mode, and it remembers the window size and the last tab you used.
 
 ## How it works

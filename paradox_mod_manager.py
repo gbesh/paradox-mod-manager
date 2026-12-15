@@ -23,7 +23,7 @@ Requires Python 3.8+ (Tkinter is included with the python.org Windows installer)
 Run:  python paradox_mod_manager.py
 """
 
-__version__ = "2.0.1"
+__version__ = "2.1.0"
 UPDATE_REPO = "gbesh/paradox-mod-manager"
 APP_NAME = "Paradox Mod Manager"
 
@@ -39,6 +39,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -217,6 +218,61 @@ def copy_missing(src, dst):
     return n
 
 
+def link_folder(src, dst):
+    """Make the folder a game insists on (src) a link to the folder you want (dst), for games that ignore
+    userdir.txt. src's files are merged into dst first (newer file wins; the older copy is kept in
+    dst/_pmm_replaced/<time>), src is kept as '<src> (before link)', then src becomes a link to dst."""
+    src, dst = os.path.normpath(src), os.path.normpath(dst)
+    if norm(src) == norm(dst):
+        raise OSError("Those are the same folder.")
+    if is_link(src):
+        raise OSError(f"{src} is already a link.")
+    os.makedirs(dst, exist_ok=True)
+    stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S")
+    replaced_dir = os.path.join(dst, "_pmm_replaced", stamp)
+    copied = replaced = 0
+    if os.path.isdir(src):
+        for dirpath, _, filenames in os.walk(src):
+            rel = os.path.relpath(dirpath, src)
+            out = os.path.normpath(os.path.join(dst, rel))
+            os.makedirs(out, exist_ok=True)
+            for fn in filenames:
+                a, b = os.path.join(dirpath, fn), os.path.join(out, fn)
+                if not os.path.exists(b):
+                    shutil.copy2(a, b)
+                    copied += 1
+                elif os.path.getmtime(a) > os.path.getmtime(b) + 1:
+                    keep = os.path.normpath(os.path.join(replaced_dir, rel, fn))
+                    os.makedirs(os.path.dirname(keep), exist_ok=True)
+                    shutil.move(b, keep)
+                    shutil.copy2(a, b)
+                    replaced += 1
+        kept = unique_dest(src + " (before link)")
+        os.rename(src, kept)
+    else:
+        kept = ""
+        os.makedirs(os.path.dirname(src), exist_ok=True)
+    try:
+        make_dir_link(src, dst)
+    except OSError:
+        if kept:
+            os.rename(kept, src)  # put things back as they were
+        raise
+    return {"copied": copied, "replaced": replaced, "replaced_dir": replaced_dir if replaced else "", "kept": kept}
+
+
+def is_running(exe_path):
+    """Is a program with this file name running? (Windows; False elsewhere or when unknown.)"""
+    if os.name != "nt" or not exe_path:
+        return False
+    try:
+        r = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {os.path.basename(exe_path)}", "/NH"],
+                           capture_output=True, text=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return os.path.basename(exe_path).lower() in r.stdout.lower()
+    except OSError:
+        return False
+
+
 def remove_userdir_txt(install_dir):
     """Delete userdir.txt (and any stray copy). Returns the paths removed."""
     removed = []
@@ -237,11 +293,18 @@ def default_user_dir(game_key, install_dir=""):
     return os.path.join(documents_dir(), "Paradox Interactive", folder)
 
 
+# files a Paradox game writes into its user-data folder while running (never written by this manager)
+ACTIVITY_FILES = ("console_history.txt", "settings.txt", "pdx_settings.txt", "pdx_settings.json",
+                  "continue_game.json")
+
+
 def newest_log_time(user_dir):
-    """mtime of the newest file in <user_dir>/logs. Paradox games rewrite these on every start,
-    so this shows when the game last used the folder (0.0 = never)."""
+    """When the game last used this folder (0.0 = never): the newest of its log files, which it rewrites
+    on every start, and the few files it keeps beside them (console history, settings)."""
     best = 0.0
-    d = os.path.join(user_dir, "logs") if user_dir else ""
+    if not user_dir:
+        return best
+    d = os.path.join(user_dir, "logs")
     try:
         for fn in os.listdir(d):
             fp = os.path.join(d, fn)
@@ -249,6 +312,11 @@ def newest_log_time(user_dir):
                 best = max(best, os.path.getmtime(fp))
     except OSError:
         pass
+    for fn in ACTIVITY_FILES:
+        try:
+            best = max(best, os.path.getmtime(os.path.join(user_dir, fn)))
+        except OSError:
+            pass
     return best
 
 
@@ -281,6 +349,7 @@ def find_recent_user_dirs(key, install_dir, configured, since):
             pass
     if install_dir and os.path.isdir(install_dir):
         base = os.path.normpath(install_dir)
+        cands.append(base)  # some copies of a game keep their data inside the install folder
         for dirpath, dirnames, _ in os.walk(base):
             depth = 0 if dirpath == base else os.path.relpath(dirpath, base).count(os.sep) + 1
             if "logs" in dirnames:
@@ -533,7 +602,8 @@ def is_newer(remote, local):
 
 def new_mod(mid, **kw):
     m = {"id": mid, "file": "", "name": mid, "version": "", "supported": "", "deps": [], "tags": [],
-         "path": "", "exists": False, "source": "Missing", "managed": False, "remote_id": "", "meta_id": ""}
+         "path": "", "exists": False, "source": "Missing", "managed": False, "remote_id": "", "meta_id": "",
+         "picture": "", "description": ""}
     m.update(kw)
     return m
 
@@ -671,7 +741,8 @@ def scan_classic_mods(user_dir, workshop=""):
             deps=as_list(d.get("dependencies") or inner.get("dependencies")),
             tags=as_list(d.get("tags") or inner.get("tags")),
             path=abspath, exists=bool(abspath) and os.path.exists(abspath), source=source, managed=managed,
-            remote_id=pick("remote_file_id") or leading_workshop_id(abspath or ""))
+            remote_id=pick("remote_file_id") or leading_workshop_id(abspath or ""),
+            picture=pick("picture"), description=pick("description"))
     return mods
 
 
@@ -704,7 +775,8 @@ def metadata_mod(path, source):
                    version=as_str(md.get("version")), supported=as_str(md.get("supported_game_version")),
                    deps=metadata_deps(md), tags=as_list(md.get("tags")), path=fwd(path),
                    exists=os.path.isdir(path), source=source, remote_id=remote if remote.isdigit() else "",
-                   meta_id=as_str(md.get("id")))
+                   meta_id=as_str(md.get("id")), picture=as_str(md.get("thumbnail")),
+                   description=as_str(md.get("short_description")))
 
 
 def scan_metadata_mods(roots):
@@ -1123,6 +1195,269 @@ def launch_problems(mods, enabled, game_raw):
     return out
 
 
+def mod_thumbnail(m):
+    """Path of a mod's preview picture that Tk can show (PNG/GIF), or ''."""
+    if not m.get("path") or not os.path.isdir(m["path"]):
+        return ""
+    names = [m.get("picture") or "", "thumbnail.png", "thumbnail.gif"]
+    for n in names:
+        if n and n.lower().endswith((".png", ".gif")):
+            fp = os.path.join(m["path"], n)
+            if os.path.isfile(fp):
+                return fp
+    return ""
+
+
+def local_copy_time(m):
+    """When the mod's files on disk last changed (its folder and descriptor)."""
+    t = 0.0
+    for fp in (m.get("path") or "", os.path.join(m.get("path") or "", "descriptor.mod"), m.get("file") or ""):
+        try:
+            t = max(t, os.path.getmtime(fp))
+        except OSError:
+            pass
+    return t
+
+
+# ============================================================================ Steam Workshop (public data, no login)
+
+WORKSHOP_API = "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/"
+
+
+def fetch_workshop_details(ids, timeout=15):
+    """{id: {title, time_updated, description, preview_url, file_size}} for public Workshop items.
+    Uses Steam's public web API: no account or key needed."""
+    out = {}
+    ids = [i for i in dict.fromkeys(str(x) for x in ids) if i.isdigit()]
+    for start in range(0, len(ids), 100):
+        batch = ids[start:start + 100]
+        form = {"itemcount": str(len(batch))}
+        form.update({f"publishedfileids[{n}]": i for n, i in enumerate(batch)})
+        data = urllib.parse.urlencode(form).encode()
+        req = urllib.request.Request(WORKSHOP_API, data=data, headers={
+            "User-Agent": f"ParadoxModManager/{__version__}", "Content-Type": "application/x-www-form-urlencoded"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            j = json.loads(r.read().decode("utf-8"))
+        for f in (j.get("response") or {}).get("publishedfiledetails") or []:
+            if str(f.get("result")) != "1":
+                continue
+            out[str(f.get("publishedfileid"))] = {
+                "title": as_str(f.get("title")), "time_updated": int(f.get("time_updated") or 0),
+                "description": as_str(f.get("description")), "preview_url": as_str(f.get("preview_url")),
+                "file_size": int(f.get("file_size") or 0)}
+    return out
+
+
+def strip_bbcode(text, limit=4000):
+    """Workshop descriptions use BBCode; turn them into plain text."""
+    text = re.sub(r"\[url=[^\]]*\](.*?)\[/url\]", r"\1", text or "", flags=re.I | re.S)
+    text = re.sub(r"\[img\].*?\[/img\]", "", text, flags=re.I | re.S)
+    text = re.sub(r"\[\*\]", "• ", text)
+    text = re.sub(r"\[/?[a-z0-9]+(=[^\]]*)?\]", "", text, flags=re.I)
+    text = re.sub(r"\n{3,}", "\n\n", text.replace("\r", "")).strip()
+    return text[:limit]
+
+
+def workshop_state(m, info):
+    """'newer' when the Workshop has an update your copy doesn't have, else ''."""
+    if not info or not info.get("time_updated") or m["source"] == "Missing":
+        return ""
+    local = local_copy_time(m)
+    return "newer" if local and info["time_updated"] > local + 3600 else ""
+
+
+# ============================================================================ save games
+
+SAVE_EXTS = (".ck3", ".eu4", ".eu5", ".hoi4", ".v3", ".rome", ".sav")
+_VERSION_RE = re.compile(r"^v?(\d+\.\d+(?:\.\d+){0,2})$")
+_VERSION_IN_RE = re.compile(r"\bv(\d+\.\d+(?:\.\d+){0,2})")
+
+
+def _save_meta_bytes(path, limit=3_000_000):
+    """The part of a save that holds its metadata (version, DLC, mods)."""
+    with open(path, "rb") as f:
+        raw = f.read(limit)
+    if raw.startswith(b"SAV"):  # Jomini: 24-byte header, metadata, then a zip with the game state
+        nl = raw.find(b"\n")
+        pk = raw.find(b"PK\x03\x04", nl)
+        return raw[nl + 1:pk] if pk > 0 else raw[nl + 1:]
+    if raw.startswith(b"PK"):  # EU4/HOI4 compressed: zip with a 'meta' entry
+        try:
+            with zipfile.ZipFile(path) as z:
+                for name in ("meta", "gamestate"):
+                    if name in z.namelist():
+                        with z.open(name) as f:
+                            return f.read(limit)
+        except (zipfile.BadZipFile, OSError):
+            return b""
+    return raw
+
+
+def is_text_save(meta):
+    head = meta.lstrip()[:12]
+    return head.startswith((b"EU4txt", b"HOI4txt", b"EU5txt", b"meta_data", b"metadata", b"date=", b"version="))
+
+
+_BIN_STRING = re.compile(rb"[\x0f\x17]\x00")  # binary token types for quoted / unquoted strings
+
+
+def save_strings(meta):
+    """Strings inside save metadata: quoted ones in text saves, length-prefixed ones in binary saves."""
+    if is_text_save(meta):
+        return [m.group(1).decode("utf-8", "replace") for m in re.finditer(rb'"([^"\n]{1,300})"', meta)]
+    out, i = [], 0
+    while True:
+        m = _BIN_STRING.search(meta, i)
+        if not m or m.start() + 4 > len(meta):
+            break
+        i = m.start()
+        n = int.from_bytes(meta[i + 2:i + 4], "little")
+        chunk = meta[i + 4:i + 4 + n]
+        if 0 < n <= 400 and len(chunk) == n and all(b >= 0x20 or b == 9 for b in chunk):
+            out.append(chunk.decode("utf-8", "replace"))
+            i += 4 + n
+        else:
+            i += 2
+    return out
+
+
+def read_save_info(path):
+    """{'version': str, 'mods': [refs in load order], 'dlc': [names]} as far as the save shows them."""
+    info = {"version": "", "mods": [], "dlc": []}
+    try:
+        meta = _save_meta_bytes(path)
+    except OSError:
+        return info
+    strs = save_strings(meta)
+    for s in strs:
+        m = _VERSION_RE.match(s.strip()) or _VERSION_IN_RE.search(s)
+        if m:
+            info["version"] = m.group(1)
+            break
+    text = meta.decode("utf-8", "replace") if is_text_save(meta) else ""
+    if text:  # text saves: savegame_versions={"1.37.0.0"}, mods_enabled_names={ { filename=".." name=".." } }
+        m = re.search(r'savegame_versions\s*=\s*\{\s*"([^"]+)"', text)
+        if m:
+            info["version"] = m.group(1)
+        for block in re.finditer(r"(mods_enabled_names|mod_enabled|enabled_mods|mods)\s*=\s*\{", text):
+            depth, j = 1, block.end()
+            while depth and j < len(text):
+                depth += {"{": 1, "}": -1}.get(text[j], 0)
+                j += 1
+            body = text[block.end():j]
+            files = re.findall(r'filename\s*=\s*"([^"]+)"', body)
+            info["mods"] = files or re.findall(r'"([^"]+)"', body)
+            if info["mods"]:
+                break
+        m = re.search(r"dlc_enabled\s*=\s*\{([^}]*)\}", text)
+        if m:
+            info["dlc"] = re.findall(r'"([^"]+)"', m.group(1))
+    if not info["mods"]:
+        info["mods"] = [s for s in strs if s.lower().endswith(".mod")]
+    return info
+
+
+def match_save_mods(info, mods):
+    """-> (installed mod ids in the save's order, refs that aren't installed)."""
+    by_id = {k.lower(): k for k, m in mods.items() if m["source"] != "Missing"}
+    by_name = {m["name"].lower(): k for k, m in mods.items() if m["source"] != "Missing"}
+    by_remote = {m["remote_id"]: k for k, m in mods.items() if m["remote_id"] and m["source"] != "Missing"}
+    found, missing = [], []
+    for ref in info["mods"]:
+        key = by_id.get(ref.lower()) or by_name.get(ref.lower())
+        if not key:
+            digits = re.search(r"(\d{6,})", ref)
+            key = by_remote.get(digits.group(1)) if digits else None
+        if not key:
+            stem = re.sub(r"^mod/|\.mod$", "", ref, flags=re.I).lower()
+            key = by_name.get(stem) or next((k for k, m in mods.items() if m["source"] != "Missing"
+                                             and base_name(m["path"]).lower() == stem), None)
+        if key and key not in found:
+            found.append(key)
+        elif not key:
+            missing.append(re.sub(r"^mod/|\.mod$", "", ref, flags=re.I))
+    return found, missing
+
+
+def list_saves(saves_dir):
+    """[(path, mtime, size)] newest first."""
+    out = []
+    for dirpath, _, filenames in os.walk(saves_dir):
+        for fn in filenames:
+            if fn.lower().endswith(SAVE_EXTS):
+                fp = os.path.join(dirpath, fn)
+                try:
+                    st = os.stat(fp)
+                except OSError:
+                    continue
+                out.append((fp, st.st_mtime, st.st_size))
+    out.sort(key=lambda x: -x[1])
+    return out
+
+
+# ============================================================================ launching (also used by desktop shortcuts)
+
+def game_launch_args(g, key):
+    exe = g["exe"] or detect_exe(key, g["install_dir"])
+    if not exe or not os.path.isfile(exe):
+        raise OSError("Game executable not found. Set it in Settings / Locations.")
+    args = [exe] + [str(a) for a in launcher_settings(g["install_dir"]).get("exeArgs", []) or []]
+    if g.get("launch_args", "").strip():
+        args += g["launch_args"].split()
+    return args
+
+
+def apply_playset(key, g, name, user_dir):
+    """Write a saved playset to the game's load file. Returns names of its mods that aren't installed."""
+    backend = make_backend(key)
+    st = backend.load(g, user_dir)
+    ps = g["playsets"].get(name)
+    if ps is None:
+        raise KeyError(f"There is no playset called '{name}' for {GAMES[key]['name']}.")
+    wanted = ps.get("mods", []) if isinstance(ps, dict) else ps
+    st["enabled"] = [m for m in wanted if m in st["mods"] and st["mods"][m]["source"] != "Missing"]
+    if isinstance(ps, dict):
+        st["disabled"] = set(ps.get("disabled_dlcs", []))
+    backend.save(user_dir, st)
+    return [m for m in wanted if m not in st["enabled"]]
+
+
+def shortcut_command(key, playset=""):
+    """(target, arguments) that start this manager in launch-only mode."""
+    args = f'--launch {key}' + (f' --playset "{playset}"' if playset else "")
+    if getattr(sys, "frozen", False):
+        return sys.executable, args
+    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    return (pyw if os.path.isfile(pyw) else sys.executable), f'"{os.path.abspath(__file__)}" {args}'
+
+
+def safe_filename(s):
+    return re.sub(r'[<>:"/\\|?*]+', "-", s).strip(" .-") or "Shortcut"
+
+
+def create_desktop_shortcut(key, g, playset="", folder=""):
+    """Windows: put a shortcut on the desktop (or in folder) that applies the playset and starts the game.
+    Returns its path."""
+    if os.name != "nt":
+        raise OSError("Desktop shortcuts are only made on Windows.")
+    target, args = shortcut_command(key, playset)
+    label = GAMES[key]["name"] + (f" - {playset}" if playset else "")
+    icon = g["exe"] or detect_exe(key, g["install_dir"]) or target
+    env = dict(os.environ, PMM_NAME=safe_filename(label) + ".lnk", PMM_TARGET=target, PMM_ARGS=args,
+               PMM_DIR=os.path.dirname(target), PMM_ICON=icon + ",0", PMM_DESC=f"Launch {label} with Paradox Mod Manager",
+               PMM_FOLDER=folder)
+    ps = ("$d=if ($env:PMM_FOLDER) { $env:PMM_FOLDER } else { [Environment]::GetFolderPath('Desktop') }; "
+          "$p=Join-Path $d $env:PMM_NAME; "
+          "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($p); $s.TargetPath=$env:PMM_TARGET; "
+          "$s.Arguments=$env:PMM_ARGS; $s.WorkingDirectory=$env:PMM_DIR; $s.IconLocation=$env:PMM_ICON; "
+          "$s.Description=$env:PMM_DESC; $s.Save(); Write-Output $p")
+    r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
+                       capture_output=True, text=True, env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if r.returncode != 0 or not r.stdout.strip():
+        raise OSError((r.stderr or "Could not create the shortcut.").strip())
+    return r.stdout.strip().splitlines()[-1]
+
+
 # ============================================================================ export / import
 
 def export_load_order(key, mods, enabled, disabled):
@@ -1407,12 +1742,13 @@ DARK = dict(bg="#1f2125", fg="#e6e6e6", field="#2a2d33", sel="#3d6fb0", selfg="#
             launch="#2e8b4a", ok="#62cc80", minor="#e0b44c", bad="#ff7b72", unknown="#9aa0a6",
             missing="#7d8187", banner="#3a3320", banner_fg="#f2dc9b")
 
-MOD_COLS = ("on", "order", "name", "version", "supported", "compat", "conflicts", "source", "notes", "path")
+MOD_COLS = ("on", "order", "name", "version", "supported", "compat", "workshop", "conflicts", "source", "notes",
+            "path")
 MOD_HEADS = {"on": "", "order": "#", "name": "Mod", "version": "Mod version", "supported": "For game version",
-             "compat": "Compatibility", "conflicts": "File conflicts", "source": "Source", "notes": "Notes",
+             "compat": "Compatibility", "conflicts": "File conflicts", "workshop": "Workshop", "source": "Source", "notes": "Notes",
              "path": "Location"}
 MOD_WIDTHS = {"on": 30, "order": 40, "name": 270, "version": 95, "supported": 130, "compat": 150,
-              "conflicts": 120, "source": 75, "notes": 200, "path": 260}
+              "conflicts": 120, "workshop": 115, "source": 75, "notes": 200, "path": 260}
 
 
 class App:
@@ -1427,6 +1763,10 @@ class App:
         self.conf_cache, self.conf_summary, self.conf_files = {}, {}, {}
         self._conf_job, self._drag, self._busy = None, None, False
         self.release = None
+        self.ws_info, self.ws_fetched, self._ws_busy = {}, 0.0, False
+        self.save_cache, self.saves, self._saves_loaded_for = {}, [], None
+        self._thumb = None
+        self.ws_check_var = tk.BooleanVar(value=bool(self.cfg["ui"].get("workshop_check", True)))
         root.title(APP_NAME)
         root.minsize(1000, 700)
         geo = self.cfg["ui"].get("geometry")
@@ -1583,6 +1923,10 @@ class App:
         f.add_command(label="Exit", command=self.on_close)
         t = menu("Tools")
         t.add_command(label="Sort by dependencies", command=self.sort_deps)
+        t.add_command(label="Check Steam Workshop for updates now", command=lambda: self.fetch_workshop(force=True))
+        t.add_checkbutton(label="Check the Workshop for mod updates automatically", variable=self.ws_check_var,
+                          command=self._toggle_ws_check)
+        t.add_command(label="Create desktop shortcut…", command=self.make_shortcut)
         t.add_command(label="Show file conflicts…", command=lambda: self.show_conflicts())
         t.add_separator()
         t.add_command(label="Open game folder", command=lambda: self._open(self.g["install_dir"]))
@@ -1656,11 +2000,16 @@ class App:
 
         self.nb = ttk.Notebook(body)
         self.nb.pack(side="left", fill="both", expand=True)
-        self.nb.bind("<<NotebookTabChanged>>", lambda e: self._remember_tab())
+        self.nb.bind("<<NotebookTabChanged>>", lambda e: self._tab_changed())
 
-        # --- Mods tab
-        tf = ttk.Frame(self.nb, padding=(0, 4, 0, 0))
-        self.nb.add(tf, text="Mods")
+        # --- Mods tab: list on top, details of the selected mod below
+        modtab = ttk.Frame(self.nb, padding=(0, 4, 0, 0))
+        self.nb.add(modtab, text="Mods")
+        pw = ttk.Panedwindow(modtab, orient="vertical")
+        pw.pack(fill="both", expand=True)
+        tf = ttk.Frame(pw)
+        pw.add(tf, weight=4)
+        self._build_details(pw)
         self.tree = ttk.Treeview(tf, columns=MOD_COLS, show="headings", selectmode="extended")
         for c in MOD_COLS:
             self.tree.heading(c, text=MOD_HEADS[c], command=lambda c=c: self.sort_by(c))
@@ -1684,6 +2033,7 @@ class App:
         self.tree.bind("<ButtonRelease-1>", self._drag_end, add="+")
         self.tree.bind("<Button-3>", self._context_menu)
         self.tree.bind("<Button-2>", self._context_menu)
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self.show_details())
 
         # --- DLC tab
         df = ttk.Frame(self.nb, padding=(0, 4, 0, 0))
@@ -1710,6 +2060,8 @@ class App:
         dt.columnconfigure(0, weight=1)
         self.dtree.bind("<Double-1>", lambda e: self.toggle_dlc())
         self.dtree.bind("<space>", lambda e: (self.toggle_dlc(), "break")[1])
+
+        self._build_saves_tab()
 
         # --- side panel
         def btn(text, cmd, **kw):
@@ -1745,6 +2097,7 @@ class App:
         ttk.Button(pf, text="Load", command=self.playset_load).pack(side="left", expand=True, fill="x")
         ttk.Button(pf, text="Save as…", command=self.playset_save).pack(side="left", expand=True, fill="x")
         ttk.Button(pf, text="Delete", command=self.playset_delete).pack(side="left", expand=True, fill="x")
+        ttk.Button(pf, text="Shortcut", command=self.make_shortcut).pack(side="left", expand=True, fill="x")
         ttk.Separator(side).pack(fill="x", pady=6)
         btn("Add mod library folder…", self.add_library)
         btn("Back up save games…", self.backup_saves_ui)
@@ -1816,6 +2169,12 @@ class App:
             self.status(msg)
         self.schedule_conflicts()
         self.check_user_dir()
+        self.show_details()
+        self._saves_loaded_for = None
+        if self.current_tab() == 2:
+            self.load_saves()
+        if self.ws_check_var.get():
+            self.fetch_workshop()
 
     def update_header(self):
         v = self.game_disp or "unknown (set install folder or a version override)"
@@ -1831,7 +2190,12 @@ class App:
             return "Not installed — disable to remove"
         if not m["exists"]:
             return "Mod files not found"
-        return "; ".join(deps.get(m["id"], []))
+        notes = list(deps.get(m["id"], []))
+        info = self.ws_info.get(m["remote_id"])
+        if workshop_state(m, info) == "newer":
+            notes.append(f"newer version on the Workshop "
+                         f"({datetime.datetime.fromtimestamp(info['time_updated']):%d %b %Y})")
+        return "; ".join(notes)
 
     def conflict_text(self, mid):
         if mid not in self.enabled:
@@ -1887,8 +2251,8 @@ class App:
                 kind, label = compat_status(m["supported"], self.game_raw)
             self.tree.insert("", "end", iid=mid, tags=[kind] + (["enabled"] if on else []), values=(
                 "☑" if on else "☐", self.enabled.index(mid) + 1 if on else "", m["name"],
-                m["version"] or "—", m["supported"] or "—", label, self.conflict_text(mid), m["source"],
-                self.notes_for(m, deps), m["path"]))
+                m["version"] or "—", m["supported"] or "—", label, self.workshop_text(m), self.conflict_text(mid),
+                m["source"], self.notes_for(m, deps), m["path"]))
         keep = [i for i in sel if self.tree.exists(i)]
         if keep:
             self.tree.selection_set(keep)
@@ -1907,6 +2271,8 @@ class App:
             self._compute_conflicts()
 
     def toggle(self):
+        if self.current_tab() == 2:
+            return
         if self.on_dlc_tab():
             return self.toggle_dlc()
         sel = self.selected()
@@ -1950,6 +2316,8 @@ class App:
         self._changed()
 
     def set_all(self, on):
+        if self.current_tab() == 2:
+            return
         if self.on_dlc_tab():
             return self.set_all_dlc(on)
         if on:
@@ -2073,7 +2441,7 @@ class App:
                 self.tree.set(mid, "conflicts", self.conflict_text(mid))
 
     def show_conflicts(self, only=None):
-        if self.on_dlc_tab():
+        if self.current_tab() != 0:
             self.nb.select(0)
         w = tk.Toplevel(self.root)
         w.title("File conflicts")
@@ -2124,11 +2492,14 @@ class App:
         fill()
 
     # ------------------------------------------------------------------ DLC
-    def on_dlc_tab(self):
+    def current_tab(self):
         try:
-            return self.nb.index(self.nb.select()) == 1
+            return self.nb.index(self.nb.select())
         except tk.TclError:
-            return False
+            return 0
+
+    def on_dlc_tab(self):
+        return self.current_tab() == 1
 
     def _remember_tab(self):
         try:
@@ -2403,9 +2774,9 @@ class App:
         when = datetime.datetime.fromtimestamp(issue["expected_time"]).strftime("%d %b %Y %H:%M")
         text = (f"{game} isn't using the user data folder set here. It last saved its data to "
                 f"{issue['expected']} ({when}), not {g['user_dir']}.")
-        actions = []
-        if self.backend.supports_userdir_txt:
-            actions.append((f"Make {self.short_name()} use my folder", self.make_game_use_folder, True))
+        actions = [("Link its folder to mine", lambda e=issue["expected"]: self.link_game_folder(e), True)]
+        if self.backend.supports_userdir_txt and not read_userdir_txt(g["install_dir"]):
+            actions.append((f"Make {self.short_name()} use my folder", self.make_game_use_folder, False))
         actions.append(("Use its folder instead", lambda e=issue["expected"]: self.use_folder(e), False))
         actions.append(("Dismiss", lambda e=issue["expected"]: self.dismiss_dir_warning(e), False))
         self.show_dir_banner(text, actions)
@@ -2488,16 +2859,324 @@ class App:
             actions = []
             if found:
                 text += f" It wrote to {found[0]} instead."
-                actions.append(("Use that folder", lambda f=found[0]: self.use_folder(f), True))
+                actions.append(("Link that folder to mine", lambda f=found[0]: self.link_game_folder(f), True))
+                actions.append(("Use that folder", lambda f=found[0]: self.use_folder(f), False))
             else:
                 text += (" Something outside this manager decides its folder, for example a different copy of the "
                          "game or a tool that changes where it saves.")
-            if self.backend.supports_userdir_txt:
+            if self.backend.supports_userdir_txt and not read_userdir_txt(g["install_dir"]):
                 actions.append((f"Make {self.short_name()} use my folder", self.make_game_use_folder, not found))
             actions.append(("Dismiss", self.hide_dir_banner, False))
             self.show_dir_banner(text, actions)
 
         self.root.after(8000, tick)
+
+    def link_game_folder(self, src):
+        """For games that ignore userdir.txt: move their data into my folder and leave a link where they look."""
+        g, game = self.g, GAMES[self.key]["name"]
+        dst = g["user_dir"]
+        if is_running(self.exe()):
+            messagebox.showwarning(APP_NAME, f"Close {game} first, then try again.", parent=self.root)
+            return
+        if not messagebox.askyesno(
+                APP_NAME, f"Move {game}'s data from\n{src}\ninto\n{dst}\nand leave a link in its place?\n\n"
+                          "The game keeps saving to the same place, but everything lands in your folder. Where both "
+                          "folders have a file, the newer one wins and the older copy is kept in _pmm_replaced. The "
+                          "original folder is kept, renamed to '… (before link)'.", parent=self.root):
+            return
+        try:
+            r = link_folder(src, dst)
+        except (OSError, shutil.Error) as e:
+            messagebox.showerror(APP_NAME, f"Couldn't link the folders:\n{e}", parent=self.root)
+            return
+        g.pop("dir_warning_dismissed", None)
+        self.save_cfg()
+        self.hide_dir_banner()
+        msg = f"Done: {src} now leads to {dst}. Copied {r['copied']} file(s), replaced {r['replaced']} older one(s)."
+        if r["kept"]:
+            msg += f"\n\nThe original folder is kept as:\n{r['kept']}\nDelete it once you're happy."
+        messagebox.showinfo(APP_NAME, msg, parent=self.root)
+        self.dirty = False
+        self.refresh()
+
+    # ------------------------------------------------------------------ mod details panel
+    def _build_details(self, pw):
+        d = ttk.Frame(pw, padding=(0, 6, 0, 0))
+        pw.add(d, weight=1)
+        self.thumb_label = ttk.Label(d, text="", width=18, anchor="center", style="Muted.TLabel")
+        self.thumb_label.grid(row=0, column=0, rowspan=4, sticky="nw", padx=(2, 10))
+        self.det_title = tk.StringVar(value="Select a mod to see its details.")
+        self.det_meta, self.det_tags = tk.StringVar(), tk.StringVar()
+        ttk.Label(d, textvariable=self.det_title, style="Header.TLabel").grid(row=0, column=1, sticky="w")
+        meta = ttk.Label(d, textvariable=self.det_meta, style="Muted.TLabel", justify="left", wraplength=500)
+        meta.grid(row=1, column=1, sticky="ew")
+        tags = ttk.Label(d, textvariable=self.det_tags, style="Muted.TLabel", justify="left", wraplength=500)
+        tags.grid(row=2, column=1, sticky="ew")
+        d.bind("<Configure>", lambda e, w=(meta, tags): [x.configure(wraplength=max(200, e.width - 330)) for x in w])
+        tf = ttk.Frame(d)
+        tf.grid(row=3, column=1, sticky="nsew", pady=(4, 0))
+        self.det_text = tk.Text(tf, height=4, wrap="word", relief="flat", padx=6, pady=4, font="TkDefaultFont")
+        dys = ttk.Scrollbar(tf, orient="vertical", command=self.det_text.yview)
+        self.det_text.configure(yscrollcommand=dys.set, state="disabled")
+        self.det_text.pack(side="left", fill="both", expand=True)
+        dys.pack(side="right", fill="y")
+        bf = ttk.Frame(d)
+        bf.grid(row=0, column=2, rowspan=4, sticky="ne", padx=(8, 0))
+        self.det_btns = [ttk.Button(bf, text="Open folder", command=self.open_selected),
+                         ttk.Button(bf, text="Workshop page", command=self._open_workshop_page)]
+        for b in self.det_btns:
+            b.pack(fill="x", pady=2)
+        d.columnconfigure(1, weight=1)
+        d.rowconfigure(3, weight=1)
+
+    def _open_workshop_page(self):
+        sel = self.selected()
+        if sel and self.mods.get(sel[0], {}).get("remote_id"):
+            self._web(f"https://steamcommunity.com/sharedfiles/filedetails/?id={self.mods[sel[0]]['remote_id']}")
+
+    def show_details(self):
+        self.style_tk(self.det_text)
+        sel = self.selected()
+        m = self.mods.get(sel[0]) if sel else None
+        self.det_text.configure(state="normal")
+        self.det_text.delete("1.0", "end")
+        if not m:
+            self.det_title.set("Select a mod to see its details.")
+            self.det_meta.set("")
+            self.det_tags.set("")
+            self.thumb_label.configure(image="", text="")
+            self.det_text.configure(state="disabled")
+            for b in self.det_btns:
+                b.configure(state="disabled")
+            return
+        info = self.ws_info.get(m["remote_id"]) or {}
+        self.det_title.set(m["name"])
+        parts = [f"Version {m['version']}" if m["version"] else "No version given",
+                 f"made for {m['supported']}" if m["supported"] else "", m["source"]]
+        if m["remote_id"]:
+            parts.append(f"Workshop {m['remote_id']}")
+        if info.get("time_updated"):
+            parts.append(f"updated on the Workshop {datetime.datetime.fromtimestamp(info['time_updated']):%d %b %Y}")
+        local = local_copy_time(m)
+        if local:
+            parts.append(f"your copy {datetime.datetime.fromtimestamp(local):%d %b %Y}")
+        if workshop_state(m, info) == "newer":
+            parts.append("⬆ newer version available")
+        self.det_meta.set("  ·  ".join(p for p in parts if p))
+        self.det_tags.set(("Tags: " + ", ".join(m["tags"])) if m["tags"] else "")
+        desc = m.get("description") or strip_bbcode(info.get("description", ""))
+        if not desc and m["remote_id"] and not info:
+            desc = "Description loads from the Steam Workshop…" if self.ws_check_var.get() else ""
+        self.det_text.insert("1.0", desc or "No description.")
+        self.det_text.configure(state="disabled")
+        self._thumb = None
+        pic = mod_thumbnail(m)
+        if pic:
+            try:
+                img = tk.PhotoImage(file=pic)
+                f = max(1, -(-max(img.width(), img.height()) // 110))
+                self._thumb = img.subsample(f, f) if f > 1 else img
+            except tk.TclError:
+                self._thumb = None
+        self.thumb_label.configure(image=self._thumb or "", text="" if self._thumb else "(no preview)")
+        self.det_btns[0].configure(state="normal" if m["exists"] else "disabled")
+        self.det_btns[1].configure(state="normal" if m["remote_id"] else "disabled")
+
+    # ------------------------------------------------------------------ Steam Workshop updates
+    def _toggle_ws_check(self):
+        self.cfg["ui"]["workshop_check"] = bool(self.ws_check_var.get())
+        self.save_cfg()
+        if self.ws_check_var.get():
+            self.fetch_workshop(force=True)
+
+    def workshop_text(self, m):
+        info = self.ws_info.get(m["remote_id"])
+        if not info or not info.get("time_updated"):
+            return ""
+        date = f"{datetime.datetime.fromtimestamp(info['time_updated']):%d %b %Y}"
+        return ("⬆ " + date) if workshop_state(m, info) == "newer" else date
+
+    def fetch_workshop(self, force=False):
+        ids = sorted({m["remote_id"] for m in self.mods.values() if m["remote_id"]})
+        if not ids or self._ws_busy:
+            return
+        if not force and time.time() - self.ws_fetched < 1800 and all(i in self.ws_info for i in ids):
+            return
+        self._ws_busy = True
+
+        def work():
+            try:
+                res, err = fetch_workshop_details(ids), None
+            except Exception as e:  # offline, Steam down…
+                res, err = {}, e
+            self.root.after(0, lambda: done(res, err))
+
+        def done(res, err):
+            self._ws_busy = False
+            if err is not None:
+                if force:
+                    self.status(f"Couldn't reach the Steam Workshop: {err}")
+                return
+            self.ws_info.update(res)
+            self.ws_fetched = time.time()
+            self.populate()
+            self.show_details()
+            newer = [m["name"] for m in self.mods.values() if workshop_state(m, self.ws_info.get(m["remote_id"]))]
+            if newer:
+                self.status(f"{len(newer)} mod(s) have a newer version on the Steam Workshop: " + ", ".join(newer[:4])
+                            + ("…" if len(newer) > 4 else "") + "  (⬆ in the Workshop column)")
+            elif force:
+                self.status(f"Checked {len(res)} Workshop mod(s): your copies are up to date.")
+
+        threading.Thread(target=work, daemon=True).start()
+
+    # ------------------------------------------------------------------ saves browser
+    def _tab_changed(self):
+        self._remember_tab()
+        if self.current_tab() == 2:
+            self.load_saves()
+
+    def _build_saves_tab(self):
+        sf = ttk.Frame(self.nb, padding=(0, 4, 0, 0))
+        self.nb.add(sf, text="Saves")
+        bar = ttk.Frame(sf)
+        bar.pack(fill="x", pady=(0, 4))
+        ttk.Button(bar, text="Refresh", command=lambda: self.load_saves(force=True)).pack(side="left")
+        ttk.Button(bar, text="Open saves folder",
+                   command=lambda: self._open(saves_location(self.user_dir())[0])).pack(side="left", padx=4)
+        ttk.Button(bar, text="Back up saves…", command=self.backup_saves_ui).pack(side="left")
+        self.saves_info = tk.StringVar()
+        ttk.Label(bar, textvariable=self.saves_info, style="Muted.TLabel").pack(side="left", padx=10)
+        pw = ttk.Panedwindow(sf, orient="vertical")
+        pw.pack(fill="both", expand=True)
+        top = ttk.Frame(pw)
+        pw.add(top, weight=3)
+        cols = ("name", "date", "size", "version", "mods", "status")
+        self.stree = ttk.Treeview(top, columns=cols, show="headings", selectmode="browse")
+        for c, h, w, st in (("name", "Save", 320, True), ("date", "Saved", 140, False), ("size", "Size", 80, False),
+                            ("version", "Game version", 110, False), ("mods", "Mods", 60, False),
+                            ("status", "Mods in this save", 260, True)):
+            self.stree.heading(c, text=h)
+            self.stree.column(c, width=w, stretch=st, anchor="e" if c in ("size", "mods") else "w")
+        ys = ttk.Scrollbar(top, orient="vertical", command=self.stree.yview)
+        self.stree.configure(yscrollcommand=ys.set)
+        self.stree.pack(side="left", fill="both", expand=True)
+        ys.pack(side="right", fill="y")
+        self.stree.bind("<<TreeviewSelect>>", lambda e: self.show_save())
+        self.stree.bind("<Double-1>", lambda e: self.use_save_mods())
+        bot = ttk.Frame(pw, padding=(0, 6, 0, 0))
+        pw.add(bot, weight=2)
+        self.save_title = tk.StringVar(value="Select a save to see the mods it was played with.")
+        ttk.Label(bot, textvariable=self.save_title, style="Header.TLabel").pack(anchor="w")
+        row = ttk.Frame(bot)
+        row.pack(fill="both", expand=True, pady=(4, 0))
+        self.save_text = tk.Text(row, height=5, wrap="word", relief="flat", padx=6, pady=4, font="TkDefaultFont")
+        self.save_text.configure(state="disabled")
+        self.save_text.pack(side="left", fill="both", expand=True)
+        self.use_save_btn = ttk.Button(row, text="Use this save's mods", style="Accent.TButton",
+                                       command=self.use_save_mods, state="disabled")
+        self.use_save_btn.pack(side="right", anchor="n", padx=(8, 0))
+
+    def load_saves(self, force=False):
+        folder = saves_location(self.user_dir())[0]
+        if not force and self._saves_loaded_for == folder:
+            return
+        self._saves_loaded_for = folder
+        self.stree.delete(*self.stree.get_children())
+        self.saves_info.set(f"Reading saves in {folder}…")
+        cache, gen = self.save_cache, object()
+        self._saves_gen = gen
+
+        def work():
+            rows = []
+            for path, mtime, size in list_saves(folder)[:300]:
+                key = (path, mtime)
+                if key not in cache:
+                    cache[key] = read_save_info(path)
+                rows.append((path, mtime, size, cache[key]))
+            self.root.after(0, lambda: done(rows) if self._saves_gen is gen else None)
+
+        def done(rows):
+            self.saves = rows
+            for i, (path, mtime, size, info) in enumerate(rows):
+                found, missing = match_save_mods(info, self.mods)
+                if not info["mods"]:
+                    status = "not recorded in the save"
+                elif missing:
+                    status = f"{len(missing)} not installed"
+                elif found == self.enabled:
+                    status = "✔ same as your current load order"
+                else:
+                    status = "all installed"
+                self.stree.insert("", "end", iid=str(i), values=(
+                    os.path.relpath(path, folder), f"{datetime.datetime.fromtimestamp(mtime):%d %b %Y %H:%M}",
+                    f"{size / 1048576:.1f} MB", info["version"] or "—", len(info["mods"]) if info["mods"] else "—",
+                    status))
+            self.saves_info.set(f"{len(rows)} save(s) in {folder}" if rows else f"No saves found in {folder}")
+            self.show_save()
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def show_save(self):
+        self.style_tk(self.save_text)
+        sel = self.stree.selection()
+        self.save_text.configure(state="normal")
+        self.save_text.delete("1.0", "end")
+        self.use_save_btn.configure(state="disabled")
+        if not sel:
+            self.save_title.set("Select a save to see the mods it was played with.")
+            self.save_text.configure(state="disabled")
+            return
+        path, mtime, size, info = self.saves[int(sel[0])]
+        self.save_title.set(f"{os.path.basename(path)}  ·  game version {info['version'] or 'unknown'}")
+        found, missing = match_save_mods(info, self.mods)
+        lines = []
+        if not info["mods"]:
+            lines.append("This game doesn't write its mod list into saves in a form the manager can read.")
+        for i, mid in enumerate(found, 1):
+            lines.append(f"{i}. {self.mods[mid]['name']}")
+        for ref in missing:
+            lines.append(f"✖ {ref}  (not installed)")
+        if info["dlc"]:
+            lines.append("DLC: " + ", ".join(info["dlc"]))
+        self.save_text.insert("1.0", "\n".join(lines))
+        self.save_text.configure(state="disabled")
+        if found:
+            self.use_save_btn.configure(state="normal")
+
+    def use_save_mods(self):
+        sel = self.stree.selection()
+        if not sel:
+            return
+        path, mtime, size, info = self.saves[int(sel[0])]
+        found, missing = match_save_mods(info, self.mods)
+        if not found:
+            return
+        self.enabled = list(found)
+        self._changed(rescan=True)
+        self.load_saves(force=True)
+        msg = f"Load order set to the {len(found)} mod(s) {os.path.basename(path)} was played with. Save or Launch to apply."
+        if missing:
+            messagebox.showwarning(APP_NAME, f"{len(missing)} mod(s) from that save aren't installed:\n\n"
+                                   + "\n".join(missing[:30]), parent=self.root)
+        self.status(msg)
+
+    # ------------------------------------------------------------------ desktop shortcuts
+    def make_shortcut(self):
+        name = self.playset_combo.get()
+        game = GAMES[self.key]["name"]
+        if not name and not messagebox.askyesno(
+                APP_NAME, f"No playset is selected, so the shortcut will start {game} with whatever load order is "
+                          "saved at the time.\n\nMake it anyway? (Pick a playset first to make one for that playset.)",
+                parent=self.root):
+            return
+        try:
+            path = create_desktop_shortcut(self.key, self.g, name)
+        except OSError as e:
+            messagebox.showerror(APP_NAME, f"Couldn't create the shortcut:\n{e}", parent=self.root)
+            return
+        messagebox.showinfo(APP_NAME, f"Shortcut created:\n{path}\n\nIt " + (f"switches to the '{name}' playset and "
+                                      if name else "") + f"starts {game} without opening the manager.", parent=self.root)
 
     def prelaunch_dialog(self, probs):
         res = {"go": False}
@@ -2976,7 +3655,38 @@ def cli_update(log_path):
         return 1
 
 
+def cli_launch(argv):
+    """paradox_mod_manager --launch <game> [--playset NAME]: what desktop shortcuts run."""
+    def arg(flag):
+        return argv[argv.index(flag) + 1] if flag in argv and argv.index(flag) + 1 < len(argv) else ""
+
+    key, playset = arg("--launch"), arg("--playset")
+    problems = []
+    try:
+        if key not in GAMES:
+            raise KeyError(f"Unknown game '{key}'.")
+        cfg = load_config()
+        g = cfg["games"][key]
+        ud = g["user_dir"] or default_user_dir(key, g["install_dir"])
+        if playset:
+            missing = apply_playset(key, g, playset, ud)
+            if missing:
+                problems.append(f"{len(missing)} mod(s) in '{playset}' aren't installed and were skipped.")
+        args = game_launch_args(g, key)
+        subprocess.Popen(args, cwd=os.path.dirname(args[0]))
+    except (OSError, KeyError, ValueError) as e:
+        problems.insert(0, str(e).strip("'\""))
+    if problems and tk is not None:
+        r = tk.Tk()
+        r.withdraw()
+        messagebox.showwarning(APP_NAME, "\n\n".join(problems), parent=r)
+        r.destroy()
+    return 1 if problems else 0
+
+
 def main():
+    if "--launch" in sys.argv:
+        sys.exit(cli_launch(sys.argv))
     if "--version" in sys.argv:
         print(__version__)
         return

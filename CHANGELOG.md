@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.1.0
+
+- **Steam Workshop update alerts.** A new Workshop column shows when each mod was last updated on the Workshop, and ⬆ marks mods with a newer version than your copy. Mods you copied in by hand are flagged too. This uses Steam's public data, so no account is needed, and it can be turned off in **Tools**.
+- **Saves tab.** Lists your saves with date, size and game version. For games that record it (CK3, Imperator, EU4), it also shows which mods each save was played with and whether they're installed. **Use this save's mods** sets your load order to match.
+- **Desktop shortcuts for playsets.** Click **Shortcut** next to a playset to put a shortcut on your desktop. It switches to that playset and starts the game without opening the manager.
+- **Mod details panel** under the mod list: thumbnail, version, the game version it was made for, tags, Workshop dates and description, with **Open folder** and **Workshop page** buttons.
+- **Folder-link fallback for games that ignore `userdir.txt`.** **Link its folder to mine** moves the game's data into your folder and leaves a link where the game looks, so it keeps saving to the same place but everything lands in your folder. Newer files win, older copies are kept, and the original folder is kept as "(before link)".
+- The "is the game really using my folder?" check now also counts the console history and settings files, and looks inside the install folder.
+
 ## 2.0.1
 
 - **Checks the game really uses your folders.** The "User data folder" setting tells the manager where to look; it can't move the game by itself. Now the manager checks which folder each game has actually been writing its logs to. If that isn't the folder you set, a banner says where the game's data really is, with **Make it use my folder** and **Use its folder instead**.

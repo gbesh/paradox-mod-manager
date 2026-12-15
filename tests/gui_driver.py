@@ -41,6 +41,30 @@ for i in range(5):
 write(W("MyMods", "Old Thing", "descriptor.mod"), 'name="Old Thing"\nversion="3"\nsupported_version="1.9.*"')
 write(os.path.join(ckud, "dlc_load.json"), json.dumps({"enabled_mods": ["mod/agot.mod"], "disabled_dlcs": []}))
 write(os.path.join(ckud, "save games", "Brenainn.ck3"), "save")
+
+
+def png(path, w=96, h=64):
+    import struct, zlib
+    raw = b"".join(b"\x00" + bytes((40, 90, 160)) * w for _ in range(h))
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+    data = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + \
+        chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    open(path, "wb").write(data)
+
+
+png(os.path.join(ckud, "mod", "agot", "thumbnail.png"))
+
+
+def bstr(t):
+    b = t.encode()
+    return b"\x0f\x00" + len(b).to_bytes(2, "little") + b
+
+
+with open(os.path.join(ckud, "save games", "King Aemon.ck3"), "wb") as fh:
+    fh.write(b"SAV0103aabbccdd00000000\n" + bstr("1.16.2") + bstr("mod/agot.mod") + bstr("mod/missing_mod.mod")
+             + b"PK\x03\x04zip")
 # ---- Victoria 3
 v3 = W("Victoria 3")
 write(os.path.join(v3, "launcher", "launcher-settings.json"), json.dumps({"version": "1.13.6 (Matcha)", "rawVersion": "1.13.6"}))
@@ -101,7 +125,10 @@ p.messagebox.askyesno = lambda *a, **k: (log.append(("askyesno", a[1])), True)[1
 p.messagebox.showinfo = lambda *a, **k: log.append(("info", a[1]))
 p.messagebox.showwarning = lambda *a, **k: log.append(("warn", a[1]))
 p.messagebox.showerror = lambda *a, **k: log.append(("error", a[1]))
-p.latest_release = lambda repo: {"tag_name": "v2.1.0", "body": "- New stuff\n- Fixes", "assets": []}
+p.fetch_workshop_details = lambda ids: {"2216670956": {
+    "title": "More Bookmarks+", "time_updated": int(p.time.time()) + 86400 * 30, "file_size": 1,
+    "description": "[h1]More Bookmarks[/h1] adds [b]lots[/b] of bookmarks.", "preview_url": ""}}
+p.latest_release = lambda repo: {"tag_name": "v9.9.0", "body": "- New stuff\n- Fixes", "assets": []}
 export_path = W("export.json")
 p.filedialog.asksaveasfilename = lambda **k: export_path if k.get("defaultextension") == ".json" else W("saves.zip")
 p.filedialog.askopenfilename = lambda **k: export_path
@@ -137,7 +164,7 @@ def s_ck3_initial():
     names = {m["name"] for m in app.mods.values()}
     check(names == {"A Game of Thrones", "More Bookmarks+", "AGOT+", "Old Thing"}, "CK3 mods discovered")
     check(len(app.dlcs) == 3, "CK3 DLC listed")
-    check(app.banner.winfo_ismapped(), "update banner shown for fake v2.1.0")
+    check(app.banner.winfo_ismapped(), "update banner shown for fake v9.9.0")
     agotp = next(k for k, m in app.mods.items() if m["name"] == "AGOT+")
     bm = next(k for k, m in app.mods.items() if m["name"] == "More Bookmarks+")
     app.tree.selection_set([agotp, bm])
@@ -278,6 +305,49 @@ def s_small():
 
 
 @step
+def s_new_features():
+    app.game_combo.set("Crusader Kings III")
+    app.on_game_change()
+    app.nb.select(0)
+    app.tree.selection_set("mod/agot.mod")
+    root.update()
+    check(app.det_title.get() == "A Game of Thrones", f"details panel shows the selected mod: {app.det_title.get()}")
+    check(str(app.thumb_label.cget("image")) != "", "details panel shows the mod's thumbnail")
+    app.fetch_workshop(force=True)
+
+
+@step
+def s_workshop_result():
+    bm = next(k for k, m in app.mods.items() if m["name"] == "More Bookmarks+")
+    check(app.tree.set(bm, "workshop").startswith("⬆"), f"Workshop column flags the update: {app.tree.set(bm, 'workshop')}")
+    check("newer version on the Workshop" in app.tree.set(bm, "notes"), "notes mention the newer Workshop version")
+    app.tree.selection_set(bm)
+    root.update()
+    check("lots of bookmarks" in app.det_text.get("1.0", "end"), "details panel shows the Workshop description")
+    shot("mods_details_workshop")
+    app.nb.select(2)
+
+
+@step
+def s_saves_tab():
+    names = [app.stree.set(i, "name") for i in app.stree.get_children()]
+    check("King Aemon.ck3" in names, f"Saves tab lists saves: {names}")
+    row = next(i for i in app.stree.get_children() if app.stree.set(i, "name") == "King Aemon.ck3")
+    check(app.stree.set(row, "version") == "1.16.2", "save shows its game version")
+    check(app.stree.set(row, "status") == "1 not installed", f"save shows missing mods: {app.stree.set(row, 'status')}")
+    app.stree.selection_set(row)
+    root.update()
+    shot("saves_tab")
+    app.use_save_mods()
+    check(app.enabled == ["mod/agot.mod"], f"'Use this save's mods' sets the load order: {app.enabled}")
+    app.make_shortcut()  # on Linux this reports that shortcuts are Windows-only
+    check(any(k == "error" and "Windows" in str(m) for k, m in log), "shortcut explains it's Windows-only here")
+    app.nb.select(0)
+    app.set_all(False)
+    app.save_order()
+
+
+@step
 def s_hoi4_banner():
     app.game_combo.set("Hearts of Iron IV")
     app.on_game_change()
@@ -291,8 +361,8 @@ def s_hoi4_banner():
                  isinstance(w, p.ttk.Button) else ""))
     check(lowest <= app.save_btn.winfo_y(), f"side panel fits with two banners ({lowest} <= {app.save_btn.winfo_y()})")
     labels = [w.cget("text") for w in app.dir_banner_btns.winfo_children()]
-    check(labels[0] == "Make HOI4 use my folder", f"fix button offered: {labels}")
-    app.dir_banner_btns.winfo_children()[0].invoke()
+    check(labels[:2] == ["Link its folder to mine", "Make HOI4 use my folder"], f"fix buttons offered: {labels}")
+    app.dir_banner_btns.winfo_children()[1].invoke()
     check(p.read_userdir_txt(hoi) == os.path.normpath(hoi_mine), "userdir.txt now points HOI4 at my folder")
     check(os.path.isfile(os.path.join(hoi_mine, "save games", "GER_1939.hoi4")), "existing saves copied across")
     root.update()
@@ -325,6 +395,12 @@ def s_watch_result():
     check(app.dir_banner.winfo_ismapped() and "hasn't written anything" in txt, f"post-launch warning: {txt}")
     check(os.path.join(hoi, "userdata", "profile") in txt, "post-launch warning says where it wrote instead")
     shot("hoi4_after_launch")
+    labels = [w.cget("text") for w in app.dir_banner_btns.winfo_children()]
+    check(labels[0] == "Link that folder to mine", f"link offered after launch: {labels}")
+    stray = os.path.join(hoi, "userdata", "profile")
+    app.dir_banner_btns.winfo_children()[0].invoke()
+    check(p.is_link(stray) and os.path.isfile(os.path.join(hoi_mine, "logs", "system.log")),
+          "game's folder now links to mine, its files merged in")
     # and the happy path: the game writes to my folder
     app.hide_dir_banner()
     t0 = p.time.time()
